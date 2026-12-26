@@ -6,15 +6,17 @@ PDF 万能工具箱 - 桌面 GUI 应用
 """
 
 import os
-import threading
+import multiprocessing
 import ctypes
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox, colorchooser
-from typing import List, Optional
+from typing import Optional
+from selection import FileSelection
+from tasks import TaskRunner
 from core import (
-    merge_pdfs, compress_pdf, add_watermark, pdf_to_images,
-    pdf_to_images_parallel, pdf_to_text,
-    get_pdf_page_count, get_file_size_str, word_to_pdf, is_word_file,
+    merge_pdfs, compress_pdf, add_watermark,
+    pdf_to_images_parallel, pdf_to_text, copy_pdf,
+    get_pdf_page_count, get_file_size_str, word_to_pdf,
     is_pdf_encrypted, unlock_pdf, encrypt_pdf,
 )
 
@@ -33,6 +35,13 @@ COLOR_ERROR = "#ef4444"
 
 FONT_FAMILY = "Microsoft YaHei UI"
 FONT_SIZE = 10
+
+
+def _file_size_label(path):
+    try:
+        return get_file_size_str(os.path.getsize(path))
+    except OSError:
+        return "檔案無法存取"
 
 
 # ── 工具定义 ──────────────────────────────────────────────────────
@@ -64,13 +73,11 @@ class PDFToolboxApp:
         self.root.title(APP_TITLE)
         self.root.configure(bg=COLOR_BG)
 
-        # 狀態
-        self.files: List[str] = []
+        self.selection = FileSelection()
+        self.tasks = TaskRunner()
         self.active_tool: Optional[str] = None
-        self.processing = False
-        # 合併用：索引順序與勾選狀態（僅 merge tool 使用）
-        self.merge_order: List[int] = []       # self.files 的索引，表示合併順序
-        self.merge_checked: List[bool] = []    # 對應 merge_order，True=勾選
+        self._control_states = []
+        self._poll_id = None
 
         self._setup_styles()
         self._build_ui()
@@ -80,6 +87,8 @@ class PDFToolboxApp:
         x = (self.root.winfo_screenwidth() - self.root.winfo_width()) // 2
         y = (self.root.winfo_screenheight() - self.root.winfo_height()) // 2
         self.root.geometry(f"+{x}+{y}")
+        self.root.protocol("WM_DELETE_WINDOW", self._on_close)
+        self._poll_id = self.root.after(50, self._poll_tasks)
 
     # ── 样式 ──────────────────────────────────────────────────────
     def _setup_styles(self):
@@ -240,7 +249,7 @@ class PDFToolboxApp:
     def _create_file_row(self, idx: int, path: str):
         """创建单个文件行"""
         name = os.path.basename(path)
-        size = get_file_size_str(os.path.getsize(path))
+        size = _file_size_label(path)
         ext = os.path.splitext(path)[1].lower()
         is_pdf = ext == '.pdf'
 
@@ -276,40 +285,32 @@ class PDFToolboxApp:
         btn_del.pack(side="right")
 
     def _on_add_files(self):
-        files = filedialog.askopenfilenames(
+        if self.processing:
+            return
+        paths = filedialog.askopenfilenames(
             title="選擇檔案（PDF / Word）",
             filetypes=[("支援的檔案", "*.pdf *.docx *.doc"),
-                       ("PDF 檔案", "*.pdf"),
-                       ("Word 檔案", "*.docx;*.doc"),
+                       ("PDF 檔案", "*.pdf"), ("Word 檔案", "*.docx;*.doc"),
                        ("所有檔案", "*.*")]
         )
-        added = False
-        for f in files:
-            ext = os.path.splitext(f)[1].lower()
-            if f not in self.files and ext in ('.pdf', '.docx', '.doc'):
-                self.files.append(f)
-                added = True
-        if not added:
-            return
-        self._refresh_file_list()
-        self._hide_result()
-        self._rebuild_merge_state()
-        # 預設選定合併工具
-        self._on_tool_select("merge")
+        if self.selection.add(paths):
+            self._refresh_file_list()
+            self._hide_result()
+            self._on_tool_select("merge")
 
     def _on_remove_file(self, idx: int):
-        self.files.pop(idx)
+        if self.processing:
+            return
+        self.selection.remove(idx)
         self._refresh_file_list()
-        self._rebuild_merge_state()
-        # 如果還在合併面板就刷新
-        if self.active_tool == "merge":
-            self._switch_options("merge")
+        if self.active_tool:
+            self._switch_options(self.active_tool)
 
     def _on_clear_files(self):
-        self.files.clear()
+        if self.processing:
+            return
+        self.selection.clear()
         self.active_tool = None
-        self.merge_order.clear()
-        self.merge_checked.clear()
         self._refresh_file_list()
         self._hide_result()
         # 清除工具按鈕高亮
@@ -323,28 +324,6 @@ class PDFToolboxApp:
         ttk.Label(self.options_content, text="請先上傳 PDF 或 Word 檔案，然後選擇一個工具",
                   style="BodyDim.TLabel").pack(pady=(12, 4))
 
-    def _rebuild_merge_state(self):
-        """根據目前 self.files 重建合併順序與勾選狀態"""
-        old_order = self.merge_order[:]
-        old_checked = self.merge_checked[:]
-
-        n = len(self.files)
-        self.merge_order = []
-        self.merge_checked = []
-
-        # 保留舊順序中仍存在的檔案
-        for idx in old_order:
-            if idx < n:
-                self.merge_order.append(idx)
-                checked = old_checked[len(self.merge_order) - 1] if len(self.merge_order) - 1 < len(old_checked) else True
-                self.merge_checked.append(checked)
-
-        # 新增不在舊順序中的檔案（附加在最後）
-        existing = set(self.merge_order)
-        for i in range(n):
-            if i not in existing:
-                self.merge_order.append(i)
-                self.merge_checked.append(True)
 
     # ── 工具区 ────────────────────────────────────────────────────
     def _build_tool_section(self):
@@ -462,7 +441,6 @@ class PDFToolboxApp:
 
     def _show_merge_options(self):
         """合併選項 — 可勾選與排序檔案"""
-        self._rebuild_merge_state()
         n = len(self.files)
         if n == 0:
             ttk.Label(self.options_content, text="請先上傳 PDF 檔案",
@@ -472,14 +450,14 @@ class PDFToolboxApp:
         # 標題資訊
         info_frame = tk.Frame(self.options_content, bg=COLOR_SURFACE)
         info_frame.pack(fill="x", pady=(0, 8))
-        tk.Label(info_frame, text=f"共 {n} 個檔案，已勾選 {sum(self.merge_checked)} 個",
+        tk.Label(info_frame, text=f"共 {n} 個檔案，已勾選 {len(self.selection.checked_paths)} 個",
                  font=(FONT_FAMILY, 10), bg=COLOR_SURFACE, fg=COLOR_TEXT_SECONDARY).pack(side="left")
 
         # 全選 / 取消全選
         def toggle_all():
-            new_val = not all(self.merge_checked)
-            for i in range(len(self.merge_checked)):
-                self.merge_checked[i] = new_val
+            if self.processing:
+                return
+            self.selection.toggle_all()
             self._switch_options("merge")
 
         tk.Button(info_frame, text="全選/取消", font=(FONT_FAMILY, 8),
@@ -499,11 +477,10 @@ class PDFToolboxApp:
         canvas.create_window((0, 0), window=list_frame, anchor="nw", width=620)
         canvas.configure(yscrollcommand=scrollbar.set)
 
-        # 顯示檔案行（依 merge_order）
-        for pos, idx in enumerate(self.merge_order):
-            path = self.files[idx]
+        # 依合併順序顯示檔案
+        for pos, path in enumerate(self.selection.merge_paths):
             name = os.path.basename(path)
-            size = get_file_size_str(os.path.getsize(path))
+            size = _file_size_label(path)
             pages = get_pdf_page_count(path)
             meta = f"{size}"
             if pages:
@@ -513,7 +490,7 @@ class PDFToolboxApp:
             row.pack(fill="x")
 
             # 勾選框
-            checked = tk.BooleanVar(value=self.merge_checked[pos])
+            checked = tk.BooleanVar(value=path in self.selection.checked_paths)
             cb = tk.Checkbutton(row, variable=checked, bg=COLOR_SURFACE,
                                 fg=COLOR_TEXT, selectcolor=COLOR_SURFACE,
                                 command=lambda p=pos, v=checked: self._on_merge_check(p, v))
@@ -541,7 +518,7 @@ class PDFToolboxApp:
                 btn_up.pack(side="right", padx=(1, 0))
 
             # ▼ 下移按鈕
-            if pos < len(self.merge_order) - 1:
+            if pos < len(self.selection.merge_paths) - 1:
                 btn_dn = tk.Button(row, text="▼", font=(FONT_FAMILY, 7),
                                    bg=COLOR_SURFACE, fg="#94a3b8", relief="flat",
                                    padx=4, pady=0, cursor="hand2",
@@ -556,7 +533,7 @@ class PDFToolboxApp:
             scrollbar.pack(side="right", fill="y")
         canvas.pack(side="left", fill="x", expand=True)
 
-        checked_count = sum(self.merge_checked)
+        checked_count = len(self.selection.checked_paths)
         self._show_process_btn(
             f"合併已勾選的 {checked_count} 個檔案" if checked_count < n else f"開始合併全部 {n} 個檔案",
             self._do_merge
@@ -564,27 +541,19 @@ class PDFToolboxApp:
 
     # ── 合併輔助方法 ────────────────────────────────────────────
     def _on_merge_check(self, pos: int, var: tk.BooleanVar):
-        """合併檔案勾選狀態變更"""
-        if pos < len(self.merge_checked):
-            self.merge_checked[pos] = var.get()
-            # 更新按鈕文字
-            n = len(self.files)
-            checked_count = sum(self.merge_checked)
-            if hasattr(self, 'process_btn') and self.process_btn.winfo_exists():
-                if checked_count < n:
-                    self.process_btn.config(text=f"合併已勾選的 {checked_count} 個檔案")
-                else:
-                    self.process_btn.config(text=f"開始合併全部 {n} 個檔案")
+        if self.processing:
+            return
+        self.selection.set_checked(pos, var.get())
+        count = len(self.selection.selected_paths)
+        if hasattr(self, "process_btn") and self.process_btn.winfo_exists():
+            self.process_btn.config(text=(
+                f"合併已勾選的 {count} 個檔案" if count < len(self.files)
+                else f"開始合併全部 {count} 個檔案"))
 
     def _merge_move(self, pos: int, direction: int):
-        """移動合併順序：direction= -1 上移，+1 下移"""
-        new_pos = pos + direction
-        if new_pos < 0 or new_pos >= len(self.merge_order):
+        if self.processing:
             return
-        # 交換 merge_order 與 merge_checked
-        self.merge_order[pos], self.merge_order[new_pos] = self.merge_order[new_pos], self.merge_order[pos]
-        self.merge_checked[pos], self.merge_checked[new_pos] = self.merge_checked[new_pos], self.merge_checked[pos]
-        # 刷新面板
+        self.selection.move(pos, direction)
         self._switch_options("merge")
 
     # ──────────────────────────────────────────────────────────────
@@ -619,8 +588,9 @@ class PDFToolboxApp:
         scale.configure(command=on_compress_change)
 
         # 原始大小提示
-        if self.files:
-            orig = get_file_size_str(os.path.getsize(self.files[0]))
+        input_path = next((path for path in self.files if path.lower().endswith(".pdf")), None)
+        if input_path:
+            orig = _file_size_label(input_path)
             ttk.Label(self.options_content, text=f"原始大小: {orig}",
                       style="BodyDim.TLabel").pack(anchor="w", pady=(4, 0))
 
@@ -813,6 +783,7 @@ class PDFToolboxApp:
         self.progress_bar = tk.Canvas(frame, height=8, bg=COLOR_BORDER, bd=0,
                                       highlightthickness=0)
         self.progress_bar.pack(fill="x", pady=(0, 4))
+        self.progress_bar.bind("<Configure>", lambda event: self._update_progress(progress))
         self._update_progress(progress)
 
     def _update_progress(self, pct: int):
@@ -884,88 +855,59 @@ class PDFToolboxApp:
     def _do_merge(self):
         if self.processing:
             return
-
-        # 收集勾選的檔案（依 merge_order 順序）
-        self._rebuild_merge_state()
-        selected = []
-        for pos, idx in enumerate(self.merge_order):
-            if pos < len(self.merge_checked) and self.merge_checked[pos]:
-                selected.append(self.files[idx])
-
+        selected = self.selection.selected_paths
         if len(selected) < 2:
             messagebox.showwarning("提示", "合併至少需要勾選 2 個 PDF 檔案")
             return
-
+        if any(not path.lower().endswith(".pdf") for path in selected):
+            messagebox.showwarning("提示", "合併僅支援 PDF，請取消勾選 Word 檔案")
+            return
         output = filedialog.asksaveasfilename(
-            title="儲存合併後的 PDF",
-            defaultextension=".pdf",
-            filetypes=[("PDF 檔案", "*.pdf")]
-        )
+            title="儲存合併後的 PDF", defaultextension=".pdf",
+            filetypes=[("PDF 檔案", "*.pdf")])
         if not output:
             return
 
-        self._start_processing()
-        self._show_processing("正在合併 PDF...")
+        def work(report):
+            merge_pdfs(selected, output)
+            return f"成功合併 {len(selected)} 個檔案", output
 
-        def run():
-            try:
-                merge_pdfs(selected, output)
-                self.root.after(0, lambda: self._finish_success(
-                    f"成功合併 {len(selected)} 個檔案", output))
-            except Exception as e:
-                self.root.after(0, lambda: self._finish_error(str(e)))
-
-        threading.Thread(target=run, daemon=True).start()
+        self._submit("正在合併 PDF...", work)
 
     def _do_compress(self):
         if self.processing:
             return
-        if not self.files:
-            messagebox.showwarning("提示", "請先新增 PDF 檔案")
+        input_path = self._first_pdf()
+        if not input_path:
             return
-
         output = filedialog.asksaveasfilename(
-            title="儲存壓縮後的 PDF",
-            defaultextension=".pdf",
-            filetypes=[("PDF 檔案", "*.pdf")]
-        )
+            title="儲存壓縮後的 PDF", defaultextension=".pdf",
+            filetypes=[("PDF 檔案", "*.pdf")])
         if not output:
             return
-
-        self._start_processing()
         quality = self.compress_var.get()
-        orig_size = os.path.getsize(self.files[0])
 
-        self._show_processing("正在壓縮 PDF...")
+        def work(report):
+            original = os.path.getsize(input_path)
+            compress_pdf(input_path, output, quality)
+            size = os.path.getsize(output)
+            ratio = max(0, int((1 - size / original) * 100)) if original else 0
+            return (f"壓縮完成！減少了 {ratio}% "
+                    f"({get_file_size_str(original)} → {get_file_size_str(size)})", output)
 
-        def run():
-            try:
-                compress_pdf(self.files[0], output, quality)
-                new_size = os.path.getsize(output)
-                ratio = max(0, int((1 - new_size / orig_size) * 100))
-                msg = f"壓縮完成！減少了 {ratio}% ({get_file_size_str(orig_size)} → {get_file_size_str(new_size)})"
-                self.root.after(0, lambda: self._finish_success(msg, output))
-            except Exception as e:
-                self.root.after(0, lambda: self._finish_error(str(e)))
-
-        threading.Thread(target=run, daemon=True).start()
+        self._submit("正在壓縮 PDF...", work)
 
     def _do_watermark(self):
         if self.processing:
             return
-        if not self.files:
-            messagebox.showwarning("提示", "請先新增 PDF 檔案")
+        input_path = self._first_pdf()
+        if not input_path:
             return
-
         output = filedialog.asksaveasfilename(
-            title="儲存帶浮水印的 PDF",
-            defaultextension=".pdf",
-            filetypes=[("PDF 檔案", "*.pdf")]
-        )
+            title="儲存帶浮水印的 PDF", defaultextension=".pdf",
+            filetypes=[("PDF 檔案", "*.pdf")])
         if not output:
             return
-
-        self._start_processing()
         opts = {
             "text": self.wm_text_var.get(),
             "font_size": self.wm_fontsize_var.get(),
@@ -975,53 +917,38 @@ class PDFToolboxApp:
             "position": self.wm_position_var.get(),
         }
 
-        self._show_processing("正在新增浮水印...")
+        def work(report):
+            add_watermark(input_path, output, **opts)
+            return "浮水印新增完成！", output
 
-        def run():
-            try:
-                add_watermark(self.files[0], output, **opts)
-                self.root.after(0, lambda: self._finish_success("浮水印新增完成！", output))
-            except Exception as e:
-                self.root.after(0, lambda: self._finish_error(str(e)))
-
-        threading.Thread(target=run, daemon=True).start()
+        self._submit("正在新增浮水印...", work)
 
     def _do_toimage(self):
         if self.processing:
             return
-        if not self.files:
-            messagebox.showwarning("提示", "請先新增 PDF 檔案")
+        input_path = self._first_pdf()
+        if not input_path:
             return
-
-        output_dir = filedialog.askdirectory(title="選擇圖片儲存目錄")
+        output_dir = filedialog.askdirectory(
+            title="選擇圖片儲存目錄",
+            initialdir=os.path.dirname(os.path.abspath(input_path)))
         if not output_dir:
             return
-
-        self._start_processing()
         fmt = self.img_format_var.get()
         scale = self.img_scale_var.get()
         quality = self.img_quality_var.get()
 
-        self._show_processing("正在轉換 PDF 為圖片...")
+        def work(report):
+            def progress(current, total):
+                report(f"正在轉換第 {current}/{total} 頁...",
+                       int(current / total * 100))
+            paths = pdf_to_images_parallel(
+                input_path, output_dir, format=fmt, scale=scale,
+                quality=quality, progress_callback=progress)
+            return (f"成功轉換 {len(paths)} 頁為 {fmt.upper()} 圖片",
+                    paths[0] if paths else None)
 
-        def progress_cb(current, total):
-            pct = int(current / total * 100)
-            self.root.after(0, lambda: self._show_processing(
-                f"正在轉換第 {current}/{total} 頁...", pct))
-
-        def run():
-            try:
-                output_paths = pdf_to_images_parallel(
-                    self.files[0], output_dir, format=fmt,
-                    scale=scale, quality=quality,
-                    progress_callback=progress_cb,
-                )
-                msg = f"成功轉換 {len(output_paths)} 頁為 {fmt.upper()} 圖片"
-                self.root.after(0, lambda: self._finish_success(msg, output_paths[0] if output_paths else None))
-            except Exception as e:
-                self.root.after(0, lambda: self._finish_error(str(e)))
-
-        threading.Thread(target=run, daemon=True).start()
+        self._submit("正在轉換 PDF 為圖片...", work)
 
     # ── 安全性（加密 / 解鎖）──────────────────────────────────────
     def _show_security_options(self):
@@ -1109,7 +1036,7 @@ class PDFToolboxApp:
         pdfs = [f for f in self.files if f.lower().endswith('.pdf')]
         if pdfs:
             name = os.path.basename(pdfs[0])
-            size = get_file_size_str(os.path.getsize(pdfs[0]))
+            size = _file_size_label(pdfs[0])
             self.sec_file_info.config(text=f"📄 {name}（{size}）", fg=COLOR_TEXT, bg="#f0fdf4")
         else:
             self.sec_file_info.config(text="尚未新增 PDF 檔案", fg="#94a3b8", bg="#f8fafc")
@@ -1131,6 +1058,10 @@ class PDFToolboxApp:
             return
 
         path = pdfs[0]
+        if not os.path.isfile(path):
+            self.sec_status.config(text="檔案無法存取，請重新選擇", fg="#d97706")
+            self.sec_status.pack(anchor="w", pady=(0, 4))
+            return
         if self.sec_mode.get() == "unlock":
             self.sec_pw_unlock_frame.pack(fill="x", pady=(0, 8))
             self.sec_pw_frame.pack(fill="x", pady=(0, 8))
@@ -1148,66 +1079,49 @@ class PDFToolboxApp:
     def _do_security(self):
         if self.processing:
             return
-
-        pdfs = [f for f in self.files if f.lower().endswith('.pdf')]
-        if not pdfs:
-            messagebox.showwarning("提示", "請先上傳 PDF 檔案")
+        input_path = self._first_pdf()
+        if not input_path:
             return
-        input_path = pdfs[0]
-
         mode = self.sec_mode.get()
         if mode == "unlock":
             password = self.sec_pw_var.get()
             if is_pdf_encrypted(input_path) and not password:
                 messagebox.showwarning("提示", "此 PDF 已加密，請輸入密碼")
                 return
+            method = None
             title = "儲存解鎖後的 PDF"
         else:
-            pw = self.sec_enc_pw.get()
-            confirm = self.sec_enc_confirm.get()
-            if not pw:
+            password = self.sec_enc_pw.get()
+            if not password:
                 messagebox.showwarning("提示", "請輸入加密密碼")
                 return
-            if pw != confirm:
+            if password != self.sec_enc_confirm.get():
                 messagebox.showwarning("提示", "兩次輸入的密碼不一致")
                 return
-            if len(pw) < 4:
+            if len(password) < 4:
                 messagebox.showwarning("提示", "密碼長度至少 4 個字元")
                 return
+            method = self.sec_enc_method.get()
             title = "儲存加密後的 PDF"
-
         output = filedialog.asksaveasfilename(
             title=title, defaultextension=".pdf",
-            filetypes=[("PDF 檔案", "*.pdf")]
-        )
+            filetypes=[("PDF 檔案", "*.pdf")])
         if not output:
             return
 
-        self._start_processing()
-
-        def run():
-            try:
-                if mode == "unlock":
-                    if is_pdf_encrypted(input_path):
-                        unlock_pdf(input_path, output, password)
-                    else:
-                        import fitz
-                        pdf = fitz.open(input_path)
-                        try:
-                            pdf.save(output, encryption=fitz.PDF_ENCRYPT_NONE)
-                        finally:
-                            pdf.close()
-                    msg = f"✅ 解鎖完成！已儲存為 {os.path.basename(output)}"
+        def work(report):
+            if mode == "unlock":
+                if is_pdf_encrypted(input_path):
+                    unlock_pdf(input_path, output, password)
                 else:
-                    encrypt_pdf(input_path, output, pw, method=self.sec_enc_method.get())
-                    msg = f"✅ 加密完成！已儲存為 {os.path.basename(output)}"
-                self.root.after(0, lambda: self._finish_success(msg, output))
-            except ValueError as e:
-                self.root.after(0, lambda: self._finish_error(str(e)))
-            except Exception as e:
-                self.root.after(0, lambda: self._finish_error(f"操作失敗：{e}"))
+                    copy_pdf(input_path, output)
+                message = "解鎖完成"
+            else:
+                encrypt_pdf(input_path, output, password, method=method)
+                message = "加密完成"
+            return f"✅ {message}！已儲存為 {os.path.basename(output)}", output
 
-        threading.Thread(target=run, daemon=True).start()
+        self._submit("正在處理 PDF 安全性...", work)
 
     # ── PDF 轉文字 ──────────────────────────────────────────────────
     def _show_totext_options(self):
@@ -1236,7 +1150,7 @@ class PDFToolboxApp:
         self._tp_idx = tk.IntVar(value=0)
         for i, pf in enumerate(pdf_files):
             name = os.path.basename(pf)
-            size = get_file_size_str(os.path.getsize(pf))
+            size = _file_size_label(pf)
             row = tk.Frame(frame, bg=COLOR_SURFACE, padx=4, pady=2)
             row.pack(fill="x")
             tk.Radiobutton(row, variable=self._tp_idx, value=i,
@@ -1261,35 +1175,23 @@ class PDFToolboxApp:
     def _do_totext(self):
         if self.processing:
             return
-
-        pdf_files = [f for f in self.files if f.lower().endswith('.pdf')]
+        pdf_files = [path for path in self.files if path.lower().endswith(".pdf")]
         if not pdf_files:
             messagebox.showwarning("提示", "請先上傳 PDF 檔案")
             return
         input_path = pdf_files[self._tp_idx.get()]
         fmt = self.tp_format.get()
-
         output = filedialog.asksaveasfilename(
-            title="儲存提取的文字",
-            defaultextension=f".{fmt}",
-            filetypes=[("文字檔案", f".{fmt}"), ("所有檔案", "*.*")]
-        )
+            title="儲存提取的文字", defaultextension=f".{fmt}",
+            filetypes=[("文字檔案", f"*.{fmt}"), ("所有檔案", "*.*")])
         if not output:
             return
 
-        self._start_processing()
-        self._show_processing(f"正在提取 PDF 文字為 {fmt.upper()}...")
+        def work(report):
+            pdf_to_text(input_path, output, format=fmt)
+            return f"✅ 文字提取完成！已儲存為 {os.path.basename(output)}", output
 
-        def run():
-            try:
-                pdf_to_text(input_path, output, format=fmt)
-                name = os.path.basename(output)
-                self.root.after(0, lambda: self._finish_success(
-                    f"✅ 文字提取完成！已儲存為 {name}", output))
-            except Exception as e:
-                self.root.after(0, lambda: self._finish_error(str(e)))
-
-        threading.Thread(target=run, daemon=True).start()
+        self._submit(f"正在提取 PDF 文字為 {fmt.upper()}...", work)
 
     # ── Word 轉 PDF ──────────────────────────────────────────────
     def _show_wordtopdf_options(self):
@@ -1313,7 +1215,7 @@ class PDFToolboxApp:
         self._wp_idx = tk.IntVar(value=0)
         for i, wf in enumerate(word_files):
             name = os.path.basename(wf)
-            size = get_file_size_str(os.path.getsize(wf))
+            size = _file_size_label(wf)
             row = tk.Frame(frame, bg=COLOR_SURFACE, padx=4, pady=2)
             row.pack(fill="x")
             tk.Radiobutton(row, variable=self._wp_idx, value=i,
@@ -1330,51 +1232,100 @@ class PDFToolboxApp:
     def _do_wordtopdf(self):
         if self.processing:
             return
-
-        word_files = [f for f in self.files if os.path.splitext(f)[1].lower() in ('.docx', '.doc')]
+        word_files = [path for path in self.files
+                      if os.path.splitext(path)[1].lower() in (".docx", ".doc")]
         if not word_files:
             messagebox.showwarning("提示", "請先上傳 Word 檔案（.docx / .doc）")
             return
-        input_path = word_files[self._wp_idx]
-
+        input_path = word_files[self._wp_idx.get()]
         output = filedialog.asksaveasfilename(
-            title="儲存轉換後的 PDF",
-            defaultextension=".pdf",
-            filetypes=[("PDF 檔案", "*.pdf")]
-        )
+            title="儲存轉換後的 PDF", defaultextension=".pdf",
+            filetypes=[("PDF 檔案", "*.pdf")])
         if not output:
             return
 
-        self._start_processing()
-        self._show_processing("正在轉換 Word 為 PDF（請稍候，Word 正在背景執行）...")
+        def work(report):
+            word_to_pdf(input_path, output)
+            return f"✅ 轉換完成！已儲存為 {os.path.basename(output)}", output
 
-        def run():
-            try:
-                word_to_pdf(input_path, output)
-                name = os.path.basename(output)
-                self.root.after(0, lambda: self._finish_success(
-                    f"✅ 轉換完成！已儲存為 {name}", output))
-            except Exception as e:
-                self.root.after(0, lambda: self._finish_error(str(e)))
+        self._submit("正在轉換 Word 為 PDF（請稍候，Word 正在背景執行）...", work)
 
-        threading.Thread(target=run, daemon=True).start()
-
-    def _start_processing(self):
-        self.processing = True
-        if hasattr(self, 'process_btn') and self.process_btn.winfo_exists():
-            self.process_btn.config(state="disabled")
 
     def _finish_success(self, message: str, output_path: Optional[str] = None):
-        self.processing = False
-        if hasattr(self, 'process_btn') and self.process_btn.winfo_exists():
-            self.process_btn.config(state="normal")
+        self._restore_controls()
         self._show_success(message, output_path)
 
     def _finish_error(self, error: str):
-        self.processing = False
-        if hasattr(self, 'process_btn') and self.process_btn.winfo_exists():
-            self.process_btn.config(state="normal")
+        self._restore_controls()
         self._show_error(error)
+
+    @property
+    def files(self):
+        return self.selection.paths
+
+    @property
+    def processing(self):
+        return self.tasks.busy
+
+    def _first_pdf(self):
+        path = next((path for path in self.files if path.lower().endswith(".pdf")), None)
+        if path is None:
+            messagebox.showwarning("提示", "請先新增 PDF 檔案")
+        return path
+
+    def _submit(self, message, work):
+        try:
+            self.tasks.start(work)
+        except Exception as error:
+            self._show_error(str(error))
+            return
+        self._disable_controls()
+        self._show_processing(message)
+
+    def _disable_controls(self):
+        controls = (tk.Button, tk.Entry, tk.Scale, tk.Checkbutton,
+                    tk.Radiobutton, ttk.Combobox)
+        pending = [self.main_frame]
+        while pending:
+            widget = pending.pop()
+            pending.extend(widget.winfo_children())
+            if isinstance(widget, controls):
+                self._control_states.append((widget, widget.cget("state")))
+                widget.configure(state="disabled")
+
+    def _restore_controls(self):
+        for widget, state in self._control_states:
+            if widget.winfo_exists():
+                widget.configure(state=state)
+        self._control_states.clear()
+
+    def _poll_tasks(self):
+        self._poll_id = None
+        for event in self.tasks.poll():
+            if event.kind == "progress":
+                self._show_processing(event.message, event.progress)
+            elif event.kind == "success":
+                self._finish_success(event.message, event.output_path)
+            else:
+                self._finish_error(event.message)
+        if self.tasks.ready_to_close:
+            self._close_now()
+        else:
+            self._poll_id = self.root.after(50, self._poll_tasks)
+
+    def _on_close(self):
+        self.tasks.request_close()
+        if self.tasks.ready_to_close:
+            self._close_now()
+        else:
+            self.root.title(APP_TITLE + "（完成後關閉）")
+            self._show_processing("正在等待目前任務完成，完成後將自動關閉...")
+
+    def _close_now(self):
+        if self._poll_id is not None:
+            self.root.after_cancel(self._poll_id)
+            self._poll_id = None
+        self.root.destroy()
 
 
 # ── 启动 ───────────────────────────────────────────────────────────
@@ -1408,4 +1359,5 @@ def main():
 
 
 if __name__ == "__main__":
+    multiprocessing.freeze_support()
     main()
